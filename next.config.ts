@@ -7,6 +7,7 @@ const nextConfig: NextConfig = {
       "iam.amazonaws.com",
       "s3.us-east-1.amazonaws.com",
       "t3.storage.dev",
+      "s3.us-east-2.amazonaws.com",
     ],
   },
 };
