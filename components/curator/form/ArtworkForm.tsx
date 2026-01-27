@@ -40,7 +40,7 @@ interface ArtworkFormProps {
 const ArtworkForm = ({ id, initialValues }: ArtworkFormProps) => {
   const router = useRouter();
   const isEdit = Boolean(id);
-
+  
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const form = useForm<FormInput, any, FormOutput>({
     resolver: zodResolver(artworkSchema),

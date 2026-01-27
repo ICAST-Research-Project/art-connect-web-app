@@ -75,7 +75,7 @@ async function uploadQrToS3(key: string, png: Buffer): Promise<string> {
       // remove ContentDisposition below and rely on <a download> in the UI.
       ContentDisposition: `attachment; filename="${key.split("/").pop()}"`,
       // ACL: "public-read", // only if your bucket policy isn’t already public
-    })
+    }),
   );
   return `${QR_PUBLIC_BASE}/${key}`;
 }
@@ -708,7 +708,7 @@ export const updateArtworkByCurator = async ({
 };
 
 export async function deleteArtworkByArtistById(
-  artworkId: string
+  artworkId: string,
 ): Promise<void> {
   if (!artworkId) {
     throw new Error("Missing artworkId");
@@ -752,7 +752,7 @@ export async function deleteArtworkByArtistById(
 }
 
 export async function deleteArtworkByCuratorId(
-  artworkId: string
+  artworkId: string,
 ): Promise<void> {
   if (!artworkId) {
     throw new Error("Missing artworkId");
@@ -830,6 +830,191 @@ async function deleteS3Keys(keys: string[]) {
       } catch (e) {
         console.error("Failed to delete S3 object", Key, e);
       }
-    })
+    }),
   );
 }
+
+// ============================================
+// ADD THESE FUNCTIONS TO actions/artwork.ts
+// ============================================
+
+export async function deleteArtworkByMuseumAdminId(
+  artworkId: string,
+): Promise<void> {
+  if (!artworkId) {
+    throw new Error("Missing artworkId");
+  }
+
+  const session = await auth();
+  if (!session?.user?.id) throw new Error("Not authenticated");
+  const user = await getUserById(session.user.id);
+  if (!user || user.accountType !== AccountType.MUSEUM_ADMIN) {
+    throw new Error("Not authorized");
+  }
+
+  // 1) Load images BEFORE deleting rows
+  const art = await db.artwork.findFirst({
+    where: { id: artworkId, createdById: user.id },
+    include: { images: { select: { id: true, url: true } } },
+  });
+  if (!art) throw new Error("Artwork not found or not your own.");
+
+  // 2) Delete from S3 (best-effort)
+  const keys = (art.images ?? [])
+    .map((img) => urlToKey(img.url))
+    .filter(Boolean);
+  await deleteS3Keys(keys);
+  const qrKey = qrUrlToKey((art as any).qrCodeUrl);
+  await deleteQrKey(qrKey);
+
+  // 3) Delete DB rows
+  await db.$transaction([
+    db.collectionArtwork.deleteMany({ where: { artworkId } }),
+    db.artworkImage.deleteMany({ where: { artworkId } }),
+    db.artwork.delete({ where: { id: artworkId } }),
+  ]);
+
+  revalidatePath("/museum/artworks");
+}
+
+export const updateArtworkByMuseumAdmin = async ({
+  id,
+  title,
+  artistId,
+  description,
+  categoryId,
+  imageUrls,
+  meAsArtist,
+}: { id: string } & artworkParams) => {
+  const auth = await getCurrentUser();
+  if (!auth) return { success: false, message: "Unauthorized" };
+  const { id: userId, accountType } = auth;
+
+  if (accountType !== AccountType.MUSEUM_ADMIN) {
+    return { success: false, message: "Not authorized" };
+  }
+
+  // Load existing (owner + current artist + existing images)
+  const existing = await db.artwork.findUnique({
+    where: { id },
+    select: {
+      createdById: true,
+      artistId: true,
+      images: { select: { url: true } },
+    },
+  });
+  if (!existing || existing.createdById !== userId) {
+    return { success: false, message: "Not found or not allowed" };
+  }
+
+  // Museum admin's display name/bio (for meAsArtist upsert)
+  const [u, museumAdmin] = await Promise.all([
+    db.user.findUnique({
+      where: { id: userId },
+      select: { name: true, email: true },
+    }),
+    db.museumAdmin.findUnique({ where: { userId }, select: { about: true } }),
+  ]);
+  const displayName =
+    (u?.name && u.name.trim()) ||
+    (u?.email ? u.email.split("@")[0] : null) ||
+    "Untitled Artist";
+  const bioText = museumAdmin?.about ?? "";
+
+  // Normalize incoming artistId
+  const normalizeId = (s?: string | null) =>
+    s && s.trim().length ? s : undefined;
+
+  let finalArtistId = existing.artistId;
+  const incomingArtistId = normalizeId(artistId);
+
+  if (meAsArtist) {
+    const me = await db.artist.upsert({
+      where: { userId },
+      update: { name: displayName, bio: bioText },
+      create: { userId, name: displayName, bio: bioText },
+      select: { id: true },
+    });
+    finalArtistId = me.id;
+
+    try {
+      await upsertArtistTextEmbedding(me.id);
+    } catch (e) {
+      console.error("Embedding (artist text) failed", e);
+    }
+  } else if (incomingArtistId) {
+    const exists = await db.artist.findUnique({
+      where: { id: incomingArtistId },
+      select: { id: true },
+    });
+    if (!exists) {
+      return { success: false, message: "Selected artist no longer exists." };
+    }
+    finalArtistId = incomingArtistId;
+  }
+
+  if (!finalArtistId) {
+    return {
+      success: false,
+      message: 'Artist is required (pick one or choose "I\'m the artist").',
+    };
+  }
+
+  // --- Image reconciliation ---
+  const incoming = (imageUrls ?? []).map((u) => u.trim()).filter(Boolean);
+  const existingUrls = new Set((existing.images ?? []).map((i) => i.url));
+  const incomingSet = new Set(incoming);
+
+  const toCreate = incoming.filter((u) => !existingUrls.has(u));
+  const toDelete = (existing.images ?? [])
+    .filter((i) => !incomingSet.has(i.url))
+    .map((i) => i.url);
+
+  // Transaction: update main fields + delete missing + add new
+  await db.$transaction([
+    db.artwork.update({
+      where: { id },
+      data: {
+        title,
+        description,
+        categoryId,
+        artistId: finalArtistId,
+      },
+    }),
+    ...(toDelete.length
+      ? [
+          db.artworkImage.deleteMany({
+            where: { artworkId: id, url: { in: toDelete } },
+          }),
+        ]
+      : []),
+    ...(toCreate.length
+      ? [
+          db.artworkImage.createMany({
+            data: toCreate.map((url) => ({ artworkId: id, url })),
+            skipDuplicates: true,
+          }),
+        ]
+      : []),
+  ]);
+
+  // Re-embed
+  try {
+    await upsertArtworkTextEmbedding(id);
+    await upsertAllArtworkImageEmbeddings(id);
+  } catch (e) {
+    console.error("Embedding (updateArtworkByMuseumAdmin) failed", e);
+  }
+
+  // Revalidate pages
+  revalidatePath(`/museum/artworks/${id}`);
+  revalidatePath(`/museum/artworks`);
+
+  // Return fresh
+  const fresh = await db.artwork.findUnique({
+    where: { id },
+    include: { images: true, category: { select: { id: true, name: true } } },
+  });
+
+  return { success: true, data: JSON.parse(JSON.stringify(fresh)) };
+};
